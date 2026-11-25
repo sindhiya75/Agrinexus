@@ -7,6 +7,7 @@ from app.schemas.gis import CentroidCoordinates
 logger = logging.getLogger(__name__)
 
 
+
 class SoilService:
     """Soil intelligence service retrieving soil chemistry, NPK metrics, and taxonomy."""
 
