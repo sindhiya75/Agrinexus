@@ -18,6 +18,7 @@ export interface HealthResponse {
 }
 
 export type TabType =
+  | 'landing'
   | 'dashboard'
   | 'my-farms'
   | 'smart-farm-map'
@@ -25,7 +26,7 @@ export type TabType =
   | 'ai-mentor'
   | 'crop-planning'
   | 'smart-farming-calendar'
+  | 'smart-budget'
   | 'irrigation'
   | 'fertilizer'
-  | 'disease-detection'
-  | 'settings';
+  | 'disease-detection';

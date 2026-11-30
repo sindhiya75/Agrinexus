@@ -25,6 +25,7 @@ import {
   RotateCw,
   AlertCircle,
   Calendar,
+  IndianRupee,
   X
 } from 'lucide-react';
 import { 
@@ -385,6 +386,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <span>Map</span>
             </button>
             <button
+              onClick={() => onNavigate('smart-budget')}
+              className="px-3 py-1.5 bg-white hover:bg-neutral-50 text-neutral-800 border border-neutral-300 text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5"
+            >
+              <IndianRupee className="w-3.5 h-3.5 text-forest-700" />
+              <span>Finances</span>
+            </button>
+            <button
               onClick={() => onNavigate('ai-mentor')}
               className="px-3 py-1.5 bg-forest-700 hover:bg-forest-800 text-white text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5"
             >
@@ -451,12 +459,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
         {/* Weather Card */}
         <div className="bg-white border border-neutral-200 rounded-2xl p-5 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between pb-3 border-b border-neutral-100 gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <CloudSun className="w-4 h-4 text-amber-600" />
                 <h3 className="font-semibold text-xs text-neutral-900 uppercase tracking-wide">Weather</h3>
               </div>
-              <span className="text-[11px] text-neutral-500 font-medium">
+              <span className="text-[11px] text-neutral-500 font-medium truncate text-right">
                 {selectedFarm?.name || 'Local'}
               </span>
             </div>
@@ -506,12 +514,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
         {/* Rainfall Card */}
         <div className="bg-white border border-neutral-200 rounded-2xl p-5 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-              <div className="flex items-center gap-2">
+            <div className="flex items-start justify-between pb-3 border-b border-neutral-100 gap-3">
+              <div className="flex items-center gap-2 shrink-0 pt-0.5">
                 <CloudRain className="w-4 h-4 text-sky-600" />
                 <h3 className="font-semibold text-xs text-neutral-900 uppercase tracking-wide">Rainfall</h3>
               </div>
-              <span className="text-[11px] text-neutral-500 font-medium">
+              <span className="text-[11px] text-neutral-500 font-medium text-right leading-tight max-w-[60%]">
                 {rainfall?.rainfall_trend || 'Normal'}
               </span>
             </div>
@@ -562,12 +570,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
         {/* Soil Health Card */}
         <div className="bg-white border border-neutral-200 rounded-2xl p-5 flex flex-col justify-between">
           <div>
-            <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between pb-3 border-b border-neutral-100 gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <Sprout className="w-4 h-4 text-forest-700" />
                 <h3 className="font-semibold text-xs text-neutral-900 uppercase tracking-wide">Soil Health</h3>
               </div>
-              <span className="text-[11px] text-neutral-500 font-medium">
+              <span className="text-[11px] text-neutral-500 font-medium truncate text-right">
                 {soil?.texture_class || 'Clay Loam'}
               </span>
             </div>

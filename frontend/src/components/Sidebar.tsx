@@ -5,13 +5,14 @@ import {
   Tractor, 
   Map, 
   Bot, 
-  Settings, 
   Sprout,
   Droplets,
   FlaskConical,
   ShieldAlert,
   Activity,
   Calendar,
+  IndianRupee,
+  Globe,
   X
 } from 'lucide-react';
 
@@ -35,6 +36,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile 
 }) => {
   const mainNavItems: NavItem[] = [
+    { id: 'landing', label: 'Overview', icon: Globe },
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'my-farms', label: 'My Farms', icon: Tractor },
     { id: 'smart-farm-map', label: 'Smart Farm Map', icon: Map },
@@ -45,6 +47,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const agronomyItems: NavItem[] = [
     { id: 'crop-planning', label: 'Crop Planning', icon: Sprout },
     { id: 'smart-farming-calendar', label: 'Farming Calendar', icon: Calendar },
+    { id: 'smart-budget', label: 'Budget & Finance', icon: IndianRupee },
     { id: 'irrigation', label: 'Irrigation', icon: Droplets },
     { id: 'fertilizer', label: 'Fertilizer', icon: FlaskConical },
     { id: 'disease-detection', label: 'Disease Detection', icon: ShieldAlert },
@@ -88,7 +91,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="overflow-y-auto">
         {/* Brand Header */}
         <div className="h-16 px-5 border-b border-forest-800/60 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
+          <div 
+            onClick={() => handleNavClick('landing')}
+            className="flex items-center gap-2.5 cursor-pointer hover:opacity-90 transition-opacity"
+            title="Return to Overview"
+          >
             <div className="w-8 h-8 rounded-lg bg-emerald-600/30 border border-emerald-400/40 flex items-center justify-center text-emerald-200">
               <Sprout className="w-4 h-4 text-emerald-300" />
             </div>
@@ -114,21 +121,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {renderNavGroup('Management', mainNavItems)}
           {renderNavGroup('Agronomy Tools', agronomyItems)}
         </div>
-      </div>
-
-      {/* Settings / Footer */}
-      <div className="p-3 border-t border-forest-800/60">
-        <button
-          onClick={() => handleNavClick('settings')}
-          className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-medium transition-colors ${
-            currentTab === 'settings'
-              ? 'bg-forest-700 text-white font-semibold'
-              : 'text-cream-200/80 hover:text-white hover:bg-forest-800/60'
-          }`}
-        >
-          <Settings className={`w-4 h-4 shrink-0 ${currentTab === 'settings' ? 'text-emerald-300' : 'text-forest-300/80'}`} />
-          <span>Settings</span>
-        </button>
       </div>
     </div>
   );

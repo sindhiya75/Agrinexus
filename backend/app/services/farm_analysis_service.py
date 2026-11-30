@@ -1,7 +1,8 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Dict, Any, Tuple
 from sqlalchemy.orm import Session
 
 from app.models.farm import Farm
@@ -15,6 +16,19 @@ from app.schemas.gis import CentroidCoordinates
 
 logger = logging.getLogger(__name__)
 
+# Fast in-memory cache for recent analyses: key -> (timestamp, UnifiedFarmAnalysisResponse)
+# Cache TTL: 10 minutes (600 seconds) - Weather & telemetry stay fresh while eliminating wait times on page navigation
+_ANALYSIS_CACHE: Dict[str, Tuple[float, UnifiedFarmAnalysisResponse]] = {}
+CACHE_TTL_SECONDS = 600.0
+
+
+def _get_cache_key(lat: float, lng: float, area: Optional[float], farm_id: Optional[str]) -> str:
+    # Round lat/lng to 3 decimal places (~110m resolution) for optimal cache hit rate
+    rounded_lat = round(lat, 3)
+    rounded_lng = round(lng, 3)
+    rounded_area = round(area or 1.0, 1)
+    return f"{farm_id or 'coord'}_{rounded_lat}_{rounded_lng}_{rounded_area}"
+
 
 class FarmAnalysisService:
     """Unified farm analysis service aggregating Soil, Weather, Rainfall, Terrain, and Water layers."""
@@ -26,8 +40,21 @@ class FarmAnalysisService:
         area_hectares: Optional[float] = 1.0,
         farm_id: Optional[str] = None,
         farm_name: Optional[str] = None,
+        force_refresh: bool = False,
     ) -> UnifiedFarmAnalysisResponse:
-        """Run concurrent multi-layer farm intelligence analysis."""
+        """Run concurrent multi-layer farm intelligence analysis with rapid in-memory caching."""
+        cache_key = _get_cache_key(latitude, longitude, area_hectares, farm_id)
+        now = time.time()
+
+        if not force_refresh and cache_key in _ANALYSIS_CACHE:
+            cached_time, cached_result = _ANALYSIS_CACHE[cache_key]
+            if now - cached_time < CACHE_TTL_SECONDS:
+                logger.debug(f"Returning cached farm analysis for {cache_key} (age: {now - cached_time:.1f}s)")
+                # Return cached data with farm name preserved
+                if farm_name and not cached_result.farm_name:
+                    cached_result.farm_name = farm_name
+                return cached_result
+
         # Execute intelligence service calls concurrently
         soil_task = SoilService.get_soil_profile(latitude, longitude)
         weather_task = WeatherService.get_weather(latitude, longitude)
@@ -59,7 +86,7 @@ class FarmAnalysisService:
             f"{rainfall_res.evapotranspiration_et0_mm_day} mm/day. {water_res.irrigation_status}."
         )
 
-        return UnifiedFarmAnalysisResponse(
+        response = UnifiedFarmAnalysisResponse(
             farm_id=farm_id,
             farm_name=farm_name,
             area_hectares=area_hectares,
@@ -72,3 +99,14 @@ class FarmAnalysisService:
             water=water_res,
             agro_climatic_summary=summary,
         )
+
+        # Store in cache
+        _ANALYSIS_CACHE[cache_key] = (now, response)
+
+        # Clean old cache entries if cache grows
+        if len(_ANALYSIS_CACHE) > 200:
+            expired_keys = [k for k, (t, _) in _ANALYSIS_CACHE.items() if now - t > CACHE_TTL_SECONDS]
+            for k in expired_keys:
+                _ANALYSIS_CACHE.pop(k, None)
+
+        return response

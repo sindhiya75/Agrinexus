@@ -24,9 +24,16 @@ from app.services.calendar_service import CalendarService
 from app.services.activity_template_service import ActivityTemplateService
 
 
+from sqlalchemy.pool import StaticPool
+
+
 @pytest.fixture
 def test_db():
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     Base.metadata.create_all(bind=engine)
     Session = sessionmaker(bind=engine)
     db = Session()

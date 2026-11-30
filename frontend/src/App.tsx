@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
+import { LandingPage } from './pages/LandingPage';
 import { Dashboard } from './pages/Dashboard';
 import { MyFarms } from './pages/MyFarms';
 import { SmartFarmMap } from './pages/SmartFarmMap';
@@ -8,16 +9,16 @@ import { FarmAnalysis } from './pages/FarmAnalysis';
 import { AIMentor } from './pages/AIMentor';
 import { CropPlanning } from './pages/CropPlanning';
 import { SmartFarmingCalendar } from './pages/SmartFarmingCalendar';
+import { SmartBudget } from './pages/SmartBudget';
 import { IrrigationPage } from './pages/IrrigationPage';
 import { FertilizerPage } from './pages/FertilizerPage';
 import { DiseaseDetectionPage } from './pages/DiseaseDetectionPage';
-import { Settings } from './pages/Settings';
 import { TabType, HealthResponse } from './types/health';
 import { fetchHealth } from './services/api';
 import { AuthProvider } from './context/AuthContext';
 
 function MainAppContent() {
-  const [currentTab, setCurrentTab] = useState<TabType>('dashboard');
+  const [currentTab, setCurrentTab] = useState<TabType>('landing');
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -44,6 +45,10 @@ function MainAppContent() {
     const interval = setInterval(checkHealth, 20000);
     return () => clearInterval(interval);
   }, [checkHealth]);
+
+  if (currentTab === 'landing') {
+    return <LandingPage onNavigate={setCurrentTab} health={health} />;
+  }
 
   return (
     <div className="flex h-screen bg-[#edf4ee] text-earth-900 overflow-hidden font-sans">
@@ -84,10 +89,10 @@ function MainAppContent() {
           {currentTab === 'ai-mentor' && <AIMentor />}
           {currentTab === 'crop-planning' && <CropPlanning />}
           {currentTab === 'smart-farming-calendar' && <SmartFarmingCalendar />}
+          {currentTab === 'smart-budget' && <SmartBudget />}
           {currentTab === 'irrigation' && <IrrigationPage />}
           {currentTab === 'fertilizer' && <FertilizerPage />}
           {currentTab === 'disease-detection' && <DiseaseDetectionPage />}
-          {currentTab === 'settings' && <Settings health={health} />}
         </main>
       </div>
     </div>

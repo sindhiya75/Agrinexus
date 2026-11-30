@@ -15,6 +15,7 @@ interface HeaderProps {
 }
 
 const TAB_TITLES: Record<TabType, string> = {
+  'landing': 'Platform Overview',
   'dashboard': 'Dashboard',
   'my-farms': 'My Farms',
   'smart-farm-map': 'Smart Farm Map',
@@ -22,10 +23,10 @@ const TAB_TITLES: Record<TabType, string> = {
   'ai-mentor': 'AI Mentor',
   'crop-planning': 'Crop Planning',
   'smart-farming-calendar': 'Smart Farming Calendar',
+  'smart-budget': 'Smart Budget & Financial Planning',
   'irrigation': 'Irrigation',
   'fertilizer': 'Fertilizer',
   'disease-detection': 'Disease Detection',
-  'settings': 'Settings',
 };
 
 export const Header: React.FC<HeaderProps> = ({

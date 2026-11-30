@@ -16,6 +16,7 @@ from app.api.v1.endpoints import (
     agent,
     tasks,
     activity_templates,
+    budgets,
 )
 
 api_router = APIRouter()
@@ -57,3 +58,6 @@ api_router.include_router(tasks.router, prefix="/tasks", tags=["Farm Tasks"])
 
 # Agronomic Activity Templates
 api_router.include_router(activity_templates.router, prefix="/activity-templates", tags=["Activity Templates"])
+
+# Smart Farming Budgets & Financial Management
+api_router.include_router(budgets.router, prefix="/budgets", tags=["Smart Farming Budgets"])

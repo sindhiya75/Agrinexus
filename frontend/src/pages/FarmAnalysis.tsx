@@ -36,7 +36,15 @@ export const FarmAnalysis: React.FC = () => {
     'all' | 'soil' | 'weather' | 'rainfall' | 'terrain' | 'water' | 'suitability' | 'irrigation'
   >('all');
   const [loading, setLoading] = useState<boolean>(false);
-  const [analysis, setAnalysis] = useState<UnifiedFarmAnalysisResponse | null>(null);
+  const [analysis, setAnalysis] = useState<UnifiedFarmAnalysisResponse | null>(() => {
+    // Instant initial restore from session cache so page renders immediately with 0 delay
+    try {
+      const cached = sessionStorage.getItem('agrinexus_last_farm_analysis');
+      return cached ? JSON.parse(cached) : null;
+    } catch {
+      return null;
+    }
+  });
   const [error, setError] = useState<string | null>(null);
 
   // Load farms if authenticated
@@ -45,34 +53,46 @@ export const FarmAnalysis: React.FC = () => {
       getFarmsApi()
         .then((data) => {
           setFarms(data);
-          if (data.length > 0) {
-            setSelectedFarmId(data[0].id);
+          if (data.length > 0 && !selectedFarmId) {
+            const first = data[0];
+            setSelectedFarmId(first.id);
+            if (first.latitude && first.longitude) {
+              setCustomLat(String(first.latitude));
+              setCustomLng(String(first.longitude));
+              setCustomArea(first.total_area_hectares ? String(first.total_area_hectares) : '2.0');
+            }
           }
         })
         .catch(() => {});
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, selectedFarmId]);
 
-  // Initial load default analysis
+  // Initial load: Only fetch if we don't already have data rendered
   useEffect(() => {
-    handleRunAnalysis();
+    if (!analysis) {
+      handleRunAnalysis(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleRunAnalysis = async () => {
+  const handleRunAnalysis = async (forceRefresh: boolean = false) => {
     setLoading(true);
     setError(null);
     try {
+      let res: UnifiedFarmAnalysisResponse;
       if (selectedFarmId) {
-        const res = await getSavedFarmAnalysisApi(selectedFarmId);
-        setAnalysis(res);
+        res = await getSavedFarmAnalysisApi(selectedFarmId, forceRefresh);
       } else {
         const lat = parseFloat(customLat) || 11.0168;
         const lng = parseFloat(customLng) || 76.9558;
         const area = parseFloat(customArea) || 1.0;
-        const res = await getFarmAnalysisApi(lat, lng, area, 'Agro Plot');
-        setAnalysis(res);
+        res = await getFarmAnalysisApi(lat, lng, area, 'Agro Plot', forceRefresh);
       }
+      setAnalysis(res);
+      // Persist in sessionStorage for instantaneous subsequent loads
+      try {
+        sessionStorage.setItem('agrinexus_last_farm_analysis', JSON.stringify(res));
+      } catch {}
     } catch (err: any) {
       setError(err?.message || 'Failed to complete farm analysis.');
     } finally {
@@ -139,7 +159,7 @@ export const FarmAnalysis: React.FC = () => {
           </button>
 
           <button
-            onClick={handleRunAnalysis}
+            onClick={() => handleRunAnalysis(true)}
             disabled={loading}
             className="px-3 py-1.5 bg-forest-700 hover:bg-forest-800 text-white text-xs font-medium rounded-lg flex items-center gap-1.5 transition-colors disabled:opacity-50"
           >
@@ -367,12 +387,14 @@ export const FarmAnalysis: React.FC = () => {
           {/* 3. RAINFALL INTELLIGENCE */}
           {(activeSubTab === 'all' || activeSubTab === 'rainfall') && (
             <div className="bg-white border border-neutral-200 rounded-2xl p-5">
-              <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-                <div className="flex items-center gap-2">
+              <div className="flex items-start justify-between pb-3 border-b border-neutral-100 gap-3">
+                <div className="flex items-center gap-2 shrink-0 pt-0.5">
                   <CloudRain className="w-4 h-4 text-sky-600" />
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-900">Rainfall & Moisture</h3>
                 </div>
-                <span className="text-xs text-neutral-500">{analysis.rainfall.rainfall_trend}</span>
+                <span className="text-xs text-neutral-500 font-medium text-right leading-tight max-w-[60%]">
+                  {analysis.rainfall.rainfall_trend}
+                </span>
               </div>
 
               <div className="mt-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5">

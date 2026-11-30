@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +19,14 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
     logger.info(f"Starting {settings.PROJECT_NAME} v{settings.VERSION} [{settings.ENVIRONMENT}]")
+    if settings.ENVIRONMENT != "testing" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from app.db.session import engine, Base
+            import app.models
+            Base.metadata.create_all(bind=engine)
+            logger.info("Database models verified and synchronized.")
+        except Exception as e:
+            logger.warning(f"Startup database synchronization notice: {e}")
     yield
     logger.info(f"Shutting down {settings.PROJECT_NAME}")
 

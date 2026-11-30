@@ -35,6 +35,23 @@ import {
   GenerateSuggestionsResponse,
   CalendarQueryParams,
 } from '../types/calendar';
+import {
+  FarmBudget,
+  BudgetPreviewRequest,
+  BudgetPreviewResponse,
+  BudgetGenerateRequest,
+  BudgetUpdateRequest,
+  BudgetItem,
+  BudgetItemCreate,
+  BudgetItemUpdate,
+  FarmExpense,
+  FarmExpenseCreate,
+  HarvestRecord,
+  HarvestRecordCreate,
+  BudgetFinancialSummary,
+  ScenarioAnalysisResponse,
+  AIFinancialInsightsResponse,
+} from '../types/budget';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
@@ -252,6 +269,34 @@ export async function calculatePolygonAreaApi(boundaryGeojson: any): Promise<Pol
   });
 }
 
+export async function validateBoundaryApi(boundaryGeojson: any): Promise<import('../types/gis').GeometryValidationResult> {
+  return apiRequest<import('../types/gis').GeometryValidationResult>('/api/v1/gis/validate-boundary', {
+    method: 'POST',
+    body: JSON.stringify({ boundary_geojson: boundaryGeojson }),
+  });
+}
+
+export async function getElevationProfileApi(
+  startLat: number,
+  startLon: number,
+  endLat: number,
+  endLon: number,
+  steps: number = 15
+): Promise<import('../types/gis').ElevationProfileResponse> {
+  return apiRequest<import('../types/gis').ElevationProfileResponse>(
+    `/api/v1/gis/elevation-profile?start_lat=${startLat}&start_lon=${startLon}&end_lat=${endLat}&end_lon=${endLon}&steps=${steps}`
+  );
+}
+
+export async function checkStreetViewAvailabilityApi(
+  latitude: number,
+  longitude: number
+): Promise<import('../types/gis').StreetViewAvailabilityResponse> {
+  return apiRequest<import('../types/gis').StreetViewAvailabilityResponse>(
+    `/api/v1/gis/street-view-availability?latitude=${latitude}&longitude=${longitude}`
+  );
+}
+
 export async function analyzeWaterResourcesApi(
   latitude: number,
   longitude: number,
@@ -287,8 +332,21 @@ export async function getFarmWaterIntelligenceApi(farmId: string): Promise<Water
 
 export async function searchNominatimLocation(query: string): Promise<NominatimLocationResult[]> {
   try {
+    // Primary: Query backend India-wide location intelligence endpoint (State, District, Taluk, Village, Pincode, GPS coords)
+    const backendResults = await apiRequest<NominatimLocationResult[]>(
+      `/api/v1/gis/search-locations?query=${encodeURIComponent(query)}&limit=8`
+    );
+    if (backendResults && backendResults.length > 0) {
+      return backendResults;
+    }
+  } catch (err) {
+    console.debug('Backend search fallback:', err);
+  }
+
+  // Secondary fallback: Nominatim if online
+  try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`,
+      `https://nominatim.openstreetmap.org/search?format=json&countrycodes=in&q=${encodeURIComponent(query)}&limit=5`,
       {
         headers: {
           'Accept': 'application/json',
@@ -299,10 +357,10 @@ export async function searchNominatimLocation(query: string): Promise<NominatimL
     if (res.ok) {
       return await res.json();
     }
-    return [];
   } catch {
-    return [];
+    // Ignore fallback failure
   }
+  return [];
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +390,8 @@ export async function getFarmAnalysisApi(
   latitude: number,
   longitude: number,
   areaHectares: number = 1.0,
-  farmName?: string
+  farmName?: string,
+  refresh: boolean = false
 ): Promise<UnifiedFarmAnalysisResponse> {
   const query = new URLSearchParams({
     latitude: String(latitude),
@@ -340,11 +399,13 @@ export async function getFarmAnalysisApi(
     area_hectares: String(areaHectares),
   });
   if (farmName) query.append('farm_name', farmName);
+  if (refresh) query.append('refresh', 'true');
   return apiRequest<UnifiedFarmAnalysisResponse>(`/api/v1/farm-analysis?${query.toString()}`);
 }
 
-export async function getSavedFarmAnalysisApi(farmId: string): Promise<UnifiedFarmAnalysisResponse> {
-  return apiRequest<UnifiedFarmAnalysisResponse>(`/api/v1/farm-analysis/${farmId}`);
+export async function getSavedFarmAnalysisApi(farmId: string, refresh: boolean = false): Promise<UnifiedFarmAnalysisResponse> {
+  const query = refresh ? '?refresh=true' : '';
+  return apiRequest<UnifiedFarmAnalysisResponse>(`/api/v1/farm-analysis/${farmId}${query}`);
 }
 
 // ========================================================
@@ -499,6 +560,178 @@ export async function generateCropSuggestionsApi(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+// ========================================================
+// PHASE 8: SMART FARMING BUDGETS & FINANCIAL MANAGEMENT
+// ========================================================
+
+export async function previewBudgetApi(payload: BudgetPreviewRequest): Promise<BudgetPreviewResponse> {
+  return apiRequest<BudgetPreviewResponse>('/api/v1/budgets/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function generateBudgetApi(payload: BudgetGenerateRequest): Promise<FarmBudget> {
+  return apiRequest<FarmBudget>('/api/v1/budgets/generate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getBudgetsApi(params: { farm_id?: string; field_id?: string; status?: string } = {}): Promise<FarmBudget[]> {
+  const queryParts: string[] = [];
+  if (params.farm_id) queryParts.push(`farm_id=${encodeURIComponent(params.farm_id)}`);
+  if (params.field_id) queryParts.push(`field_id=${encodeURIComponent(params.field_id)}`);
+  if (params.status) queryParts.push(`status=${encodeURIComponent(params.status)}`);
+  const qs = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+  return apiRequest<FarmBudget[]>(`/api/v1/budgets/${qs}`);
+}
+
+export async function getBudgetDetailsApi(budgetId: string): Promise<FarmBudget> {
+  return apiRequest<FarmBudget>(`/api/v1/budgets/${budgetId}`);
+}
+
+export async function updateBudgetApi(budgetId: string, payload: BudgetUpdateRequest): Promise<FarmBudget> {
+  return apiRequest<FarmBudget>(`/api/v1/budgets/${budgetId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBudgetApi(budgetId: string): Promise<void> {
+  return apiRequest<void>(`/api/v1/budgets/${budgetId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function approveBudgetApi(budgetId: string, notes?: string): Promise<FarmBudget> {
+  return apiRequest<FarmBudget>(`/api/v1/budgets/${budgetId}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ notes }),
+  });
+}
+
+export async function regenerateBudgetItemsApi(budgetId: string): Promise<FarmBudget> {
+  return apiRequest<FarmBudget>(`/api/v1/budgets/${budgetId}/regenerate-items`, {
+    method: 'POST',
+  });
+}
+
+export async function getBudgetSummaryApi(budgetId: string): Promise<BudgetFinancialSummary> {
+  return apiRequest<BudgetFinancialSummary>(`/api/v1/budgets/${budgetId}/summary`);
+}
+
+export async function addBudgetItemApi(budgetId: string, payload: BudgetItemCreate): Promise<BudgetItem> {
+  return apiRequest<BudgetItem>(`/api/v1/budgets/${budgetId}/items`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateBudgetItemApi(budgetId: string, itemId: string, payload: BudgetItemUpdate): Promise<BudgetItem> {
+  return apiRequest<BudgetItem>(`/api/v1/budgets/${budgetId}/items/${itemId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBudgetItemApi(budgetId: string, itemId: string): Promise<void> {
+  await apiRequest<void>(`/api/v1/budgets/${budgetId}/items/${itemId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function recordExpenseApi(budgetId: string, payload: FarmExpenseCreate): Promise<FarmExpense> {
+  return apiRequest<FarmExpense>(`/api/v1/budgets/${budgetId}/expenses`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getExpensesApi(budgetId: string, category?: string): Promise<FarmExpense[]> {
+  const qs = category ? `?category=${encodeURIComponent(category)}` : '';
+  return apiRequest<FarmExpense[]>(`/api/v1/budgets/${budgetId}/expenses${qs}`);
+}
+
+export async function updateExpenseApi(budgetId: string, expenseId: string, payload: Partial<FarmExpenseCreate>): Promise<FarmExpense> {
+  return apiRequest<FarmExpense>(`/api/v1/budgets/${budgetId}/expenses/${expenseId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteExpenseApi(budgetId: string, expenseId: string): Promise<void> {
+  await apiRequest<void>(`/api/v1/budgets/${budgetId}/expenses/${expenseId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function recordHarvestApi(budgetId: string, payload: HarvestRecordCreate): Promise<HarvestRecord> {
+  return apiRequest<HarvestRecord>(`/api/v1/budgets/${budgetId}/harvests`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getHarvestsApi(budgetId: string): Promise<HarvestRecord[]> {
+  return apiRequest<HarvestRecord[]>(`/api/v1/budgets/${budgetId}/harvests`);
+}
+
+export async function updateHarvestApi(budgetId: string, harvestId: string, payload: Partial<HarvestRecordCreate>): Promise<HarvestRecord> {
+  return apiRequest<HarvestRecord>(`/api/v1/budgets/${budgetId}/harvests/${harvestId}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteHarvestApi(budgetId: string, harvestId: string): Promise<void> {
+  await apiRequest<void>(`/api/v1/budgets/${budgetId}/harvests/${harvestId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function getScenarioAnalysisApi(
+  budgetId: string,
+  params?: { yield_variation_pct?: number; price_variation_pct?: number; cost_overrun_pct?: number }
+): Promise<ScenarioAnalysisResponse> {
+  const parts: string[] = [];
+  if (params?.yield_variation_pct !== undefined) parts.push(`yield_variation_pct=${params.yield_variation_pct}`);
+  if (params?.price_variation_pct !== undefined) parts.push(`price_variation_pct=${params.price_variation_pct}`);
+  if (params?.cost_overrun_pct !== undefined) parts.push(`cost_overrun_pct=${params.cost_overrun_pct}`);
+  const qs = parts.length > 0 ? `?${parts.join('&')}` : '';
+  return apiRequest<ScenarioAnalysisResponse>(`/api/v1/budgets/${budgetId}/scenarios${qs}`, {
+    method: 'POST',
+  });
+}
+
+export async function getAIFinancialInsightsApi(budgetId: string): Promise<AIFinancialInsightsResponse> {
+  return apiRequest<AIFinancialInsightsResponse>(`/api/v1/budgets/${budgetId}/ai-insights`);
+}
+
+export async function uploadReceiptApi(budgetId: string, file: File): Promise<{ filename: string; receipt_url: string }> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const token = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const response = await fetch(`${API_BASE_URL}/api/v1/budgets/${budgetId}/upload-receipt`, {
+    method: 'POST',
+    headers,
+    body: formData,
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || 'Failed to upload receipt file');
+  }
+
+  return response.json();
 }
 
 

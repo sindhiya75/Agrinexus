@@ -1,5 +1,5 @@
-from typing import Any, Dict
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Dict, List
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_active_user
@@ -14,10 +14,41 @@ from app.schemas.gis import (
     WaterIntelligenceRequest,
     WaterIntelligenceResponse,
     SaveBoundaryRequest,
+    LocationSearchResult,
+    ElevationProfileResponse,
+    StreetViewAvailabilityResponse,
+    GeometryValidationResult,
 )
 from app.services.gis_service import GISService
+from app.services.india_location_service import IndiaLocationService
 
 router = APIRouter()
+
+
+@router.get(
+    "/search-locations",
+    response_model=List[LocationSearchResult],
+    summary="Nationwide India Location Search & Autocomplete",
+    description="Search state, district, taluk, village, city, PIN code, or GPS lat/lng coordinates across India.",
+)
+def search_locations(
+    query: str = Query(..., min_length=1, description="Location search query (e.g. Coimbatore, Mandya, 641001, 11.0168,76.9558)"),
+    limit: int = Query(10, ge=1, le=50),
+):
+    """Nationwide location lookup, PIN code resolution, and GPS coordinate parsing."""
+    results = IndiaLocationService.search_locations(query, limit=limit)
+    return results
+
+
+@router.post(
+    "/validate-boundary",
+    response_model=GeometryValidationResult,
+    summary="Validate Polygon Boundary Geometry",
+    description="Checks for self-intersections, minimum vertices, closure, duplicate vertices, and geometric validity.",
+)
+def validate_polygon_boundary(payload: PolygonAreaRequest):
+    """Validate boundary polygon geometry without saving."""
+    return GISService.validate_boundary_geometry(payload.boundary_geojson)
 
 
 @router.post(
@@ -41,6 +72,37 @@ def calculate_polygon_area(payload: PolygonAreaRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Failed to calculate polygon area: {exc}",
         )
+
+
+@router.get(
+    "/elevation-profile",
+    response_model=ElevationProfileResponse,
+    summary="Calculate Elevation Transect Profile",
+    description="Calculates elevation profile, slope gradient, and terrain undulations along a field transect line.",
+)
+def get_elevation_profile(
+    start_lat: float = Query(..., ge=-90, le=90),
+    start_lon: float = Query(..., ge=-180, le=180),
+    end_lat: float = Query(..., ge=-90, le=90),
+    end_lon: float = Query(..., ge=-180, le=180),
+    steps: int = Query(15, ge=5, le=50),
+):
+    """Get elevation profile along a transect line."""
+    return GISService.calculate_elevation_profile(start_lat, start_lon, end_lat, end_lon, steps=steps)
+
+
+@router.get(
+    "/street-view-availability",
+    response_model=StreetViewAvailabilityResponse,
+    summary="Check Street-Level Imagery Coverage",
+    description="Inspects availability of street-level roadside panoramic imagery for field coordinates.",
+)
+def check_street_view_availability(
+    latitude: float = Query(..., ge=-90, le=90),
+    longitude: float = Query(..., ge=-180, le=180),
+):
+    """Assess available street-level imagery coverage for agricultural location."""
+    return GISService.check_street_view_availability(latitude, longitude)
 
 
 @router.post(

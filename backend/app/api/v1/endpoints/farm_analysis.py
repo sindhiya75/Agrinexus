@@ -22,6 +22,7 @@ async def analyze_farm_coordinates(
     longitude: float = Query(..., ge=-180, le=180, description="Longitude in decimal degrees"),
     area_hectares: Optional[float] = Query(1.0, ge=0.01, description="Farm area in hectares"),
     farm_name: Optional[str] = Query(None, description="Optional farm title"),
+    refresh: bool = Query(False, description="Force telemetry refresh bypassing cache"),
 ):
     """Generate comprehensive multi-layer agro-ecological report for coordinates."""
     return await FarmAnalysisService.analyze_farm(
@@ -29,6 +30,7 @@ async def analyze_farm_coordinates(
         longitude=longitude,
         area_hectares=area_hectares,
         farm_name=farm_name,
+        force_refresh=refresh,
     )
 
 
@@ -40,6 +42,7 @@ async def analyze_farm_coordinates(
 )
 async def analyze_saved_farm(
     farm_id: str,
+    refresh: bool = Query(False, description="Force telemetry refresh bypassing cache"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
@@ -63,4 +66,5 @@ async def analyze_saved_farm(
         area_hectares=farm.total_area_hectares or 1.0,
         farm_id=farm.id,
         farm_name=farm.name,
+        force_refresh=refresh,
     )

@@ -18,6 +18,22 @@ class PolygonAreaRequest(BaseModel):
     boundary_geojson: Dict[str, Any] = Field(..., description="GeoJSON Polygon or MultiPolygon object")
 
 
+class GeometryValidationIssue(BaseModel):
+    code: str
+    message: str
+    severity: str  # "error", "warning", "info"
+
+
+class GeometryValidationResult(BaseModel):
+    is_valid: bool
+    issues: List[GeometryValidationIssue] = []
+    vertex_count: int
+    has_self_intersections: bool = False
+    has_duplicate_vertices: bool = False
+    is_closed: bool = True
+    min_area_valid: bool = True
+
+
 class PolygonAreaResponse(BaseModel):
     area_sq_meters: float
     area_hectares: float
@@ -27,6 +43,8 @@ class PolygonAreaResponse(BaseModel):
     centroid: CentroidCoordinates
     bounding_box: BoundingBox
     geometry_type: str
+    vertex_count: int = 0
+    validation: Optional[GeometryValidationResult] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -77,3 +95,45 @@ class WaterIntelligenceResponse(BaseModel):
 
 class SaveBoundaryRequest(BaseModel):
     boundary_geojson: Dict[str, Any] = Field(..., description="Valid GeoJSON Polygon for the farm/field")
+
+
+class LocationSearchResult(BaseModel):
+    place_id: str
+    display_name: str
+    name: str
+    category: str  # state, district, taluk, village, city, pincode, coordinates
+    state: Optional[str] = None
+    district: Optional[str] = None
+    lat: float
+    lon: float
+    boundingbox: Optional[List[float]] = None  # [min_lat, max_lat, min_lon, max_lon]
+
+
+class ElevationProfilePoint(BaseModel):
+    distance_meters: float
+    elevation_meters: float
+    latitude: float
+    longitude: float
+
+
+class ElevationProfileResponse(BaseModel):
+    points: List[ElevationProfilePoint]
+    min_elevation: float
+    max_elevation: float
+    avg_elevation: float
+    elevation_gain: float
+    elevation_loss: float
+    max_slope_percent: float
+    avg_slope_percent: float
+    data_source: str
+
+
+class StreetViewAvailabilityResponse(BaseModel):
+    latitude: float
+    longitude: float
+    is_available: bool = False
+    coverage_status: str  # "available", "partial", "unavailable"
+    provider: str
+    message: str
+    nearest_coverage_road: Optional[str] = None
+    approx_distance_km: Optional[float] = None
