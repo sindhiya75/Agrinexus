@@ -131,3 +131,71 @@ def test_agent_unauthorized_farm_access(client):
     data = response.json()
     # Agent should flag unauthorized access in its response
     assert "unauthorized" in data["reply"].lower() or "permission" in data["reply"].lower()
+
+
+def test_agent_chat_open_ended_pest_disease(client):
+    """Test open-ended question regarding tomato early blight disease diagnosis and safety advice."""
+    headers = get_auth_header(client, "tomato_grower@agrinexus.ai")
+    payload = {
+        "message": "Why are my tomato leaves developing concentric brown target spots with yellow halos?",
+        "latitude": 11.0168,
+        "longitude": 76.9558,
+        "crop_name": "tomato"
+    }
+    response = client.post("/api/agent/chat", json=payload, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    reply = data["reply"].lower()
+    assert "early blight" in reply or "alternaria" in reply or "fungus" in reply
+    assert "safety" in reply or "precaution" in reply
+
+
+def test_agent_chat_tamil_language(client):
+    """Test bilingual Tamil query and response generation."""
+    headers = get_auth_header(client, "tamil_farmer@agrinexus.ai")
+    payload = {
+        "message": "தக்காளி இலை கருகல் நோய்க்கு என்ன மருந்து அடிக்க வேண்டும்?",
+        "language": "ta",
+        "latitude": 11.0168,
+        "longitude": 76.9558
+    }
+    response = client.post("/api/agent/chat", json=payload, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["language"] == "ta"
+    assert "விவசாய வழிகாட்டி" in data["reply"] or "பாதுகாப்பு" in data["reply"] or "பயிர்" in data["reply"]
+
+
+def test_agent_chat_clarification_prompt(client):
+    """Test that ambiguous chemical spraying question triggers clarifying options."""
+    headers = get_auth_header(client, "curious_farmer@agrinexus.ai")
+    payload = {
+        "message": "I want to spray pesticide on my crop, what should I use?",
+        "latitude": 11.0168,
+        "longitude": 76.9558
+    }
+    response = client.post("/api/agent/chat", json=payload, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data.get("clarification") is not None
+    assert data["clarification"]["needs_clarification"] is True
+    assert len(data["clarification"]["suggested_options"]) > 0
+
+
+def test_agent_chat_image_diagnosis(client):
+    """Test visual foliar diagnosis using base64 encoded synthetic leaf image."""
+    headers = get_auth_header(client, "vision_farmer@agrinexus.ai")
+    # 1x1 transparent PNG as base64
+    sample_b64 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    payload = {
+        "message": "What is wrong with my plant leaf?",
+        "image_base64": sample_b64,
+        "crop_name": "tomato",
+        "latitude": 11.0168,
+        "longitude": 76.9558
+    }
+    response = client.post("/api/agent/chat", json=payload, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert "detect_crop_disease" in data["tools_executed"]
+    assert "visual" in data["reply"].lower() or "diagnosis" in data["reply"].lower()

@@ -1,15 +1,22 @@
 """
 AgriNexus Farming Mentor Agent Workflow powered by LangGraph.
-Implements:
-  Intent Parser -> Planner -> Tool Executor -> Reasoner -> Response Synthesizer
+Implements Open-Ended, Context-Aware Natural Language Agricultural Reasoning:
+1. Context Retrieval (Farm, Field, Crops, Tasks, Budgets, GIS)
+2. Intent & Topic Parser (Open-ended inquiry classification)
+3. Dynamic Execution & ML Integration (Soil, Weather, Rainfall, Terrain, Water, Disease CV)
+4. Knowledge Synthesis (Grounded agronomy, safety warnings, bilingual EN/TA)
+5. Session Continuity & Clarifying Follow-ups
 """
 import uuid
+import base64
 import logging
 from typing import Dict, Any, List, Optional, TypedDict
 from sqlalchemy.orm import Session
 from langgraph.graph import StateGraph, END
 
 from app.models.user import User
+from app.agent.context_loader import retrieve_farm_and_field_context
+from app.agent.agronomic_knowledge import query_agricultural_knowledge
 from app.agent.tools.agricultural_tools import (
     tool_get_farm_location,
     tool_get_farm_area,
@@ -24,7 +31,7 @@ from app.agent.tools.agricultural_tools import (
     tool_predict_yield,
     tool_detect_crop_disease,
 )
-from app.schemas.agent import AgentChatRequest, AgentChatResponse, DataCitation
+from app.schemas.agent import AgentChatRequest, AgentChatResponse, DataCitation, ClarificationPrompt
 
 logger = logging.getLogger(__name__)
 
@@ -33,63 +40,109 @@ class AgentState(TypedDict):
     session_id: str
     user_id: str
     farm_id: Optional[str]
+    field_id: Optional[str]
     user_message: str
     latitude: Optional[float]
     longitude: Optional[float]
     area_ha: float
     crop_name: Optional[str]
-    
-    # Internal execution tracking
+    language: str
+    image_base64: Optional[str]
+
+    # Context & Tool Execution
+    farm_context: Optional[Dict[str, Any]]
     detected_intent: str
     tool_plan: List[str]
     tool_results: Dict[str, Any]
     reasoning_traces: List[str]
     data_citations: List[Dict[str, str]]
     final_reply: str
-    farm_context: Optional[Dict[str, Any]]
+    clarification: Optional[Dict[str, Any]]
 
 
-# Session store for conversation continuity
+# Session store for conversation continuity & memory
 SESSION_MEMORY: Dict[str, List[Dict[str, str]]] = {}
 
 
-def intent_parser_node(state: AgentState) -> AgentState:
-    """Analyze farmer's inquiry to classify intent and extract target concepts."""
-    msg = state["user_message"].lower()
+def context_loader_node(state: AgentState, current_user: Optional[User], db: Session) -> AgentState:
+    """Retrieve full database context for selected farm and field."""
+    farm_ctx = retrieve_farm_and_field_context(
+        farm_id=state.get("farm_id"),
+        field_id=state.get("field_id"),
+        current_user=current_user,
+        db=db,
+    )
+    state["farm_context"] = farm_ctx
 
-    if any(k in msg for k in ["this week", "week plan", "schedule", "what should i do", "advice", "overview"]):
-        intent = "weekly_farm_planning"
-    elif any(k in msg for k in ["fertilizer", "urea", "dap", "mop", "nutrient", "npk"]):
-        intent = "fertilizer_advisory"
-    elif any(k in msg for k in ["water", "irrigate", "irrigation", "deficit", "drip", "moisture"]):
-        intent = "irrigation_planning"
-    elif any(k in msg for k in ["crop", "plant", "sow", "suitable", "which crop", "recommend crop"]):
-        intent = "crop_recommendation"
-    elif any(k in msg for k in ["yield", "tonnes", "harvest", "production", "how much will i get"]):
-        intent = "yield_prediction"
-    elif any(k in msg for k in ["disease", "pest", "leaf", "blight", "spots", "fungus"]):
-        intent = "disease_inquiry"
-    elif any(k in msg for k in ["weather", "rain", "temperature", "forecast", "climate"]):
-        intent = "weather_inquiry"
-    elif any(k in msg for k in ["soil", "ph", "texture", "fertility", "organic carbon"]):
-        intent = "soil_inquiry"
-    else:
-        intent = "general_agro_inquiry"
+    # Hydrate coordinates and area if available in farm entity
+    if farm_ctx.get("has_farm"):
+        if farm_ctx.get("latitude") and not state.get("latitude"):
+            state["latitude"] = farm_ctx["latitude"]
+        if farm_ctx.get("longitude") and not state.get("longitude"):
+            state["longitude"] = farm_ctx["longitude"]
+        if farm_ctx.get("total_area_ha") and not state.get("area_ha"):
+            state["area_ha"] = farm_ctx["total_area_ha"]
 
-    state["detected_intent"] = intent
-    state["reasoning_traces"].append(f"Parsed intent: '{intent}' from user query: '{state['user_message']}'.")
+        # If sub-field selected with specific area
+        if farm_ctx.get("selected_field") and farm_ctx["selected_field"].get("area_ha"):
+            state["area_ha"] = farm_ctx["selected_field"]["area_ha"]
+
+        f_name = farm_ctx.get("farm_name")
+        fld_name = farm_ctx.get("selected_field", {}).get("name") if farm_ctx.get("selected_field") else None
+        target = f"{f_name} (Field: {fld_name})" if fld_name else f_name
+        state["reasoning_traces"].append(f"Loaded farm context for '{target}' with {len(farm_ctx.get('active_crops', []))} active crops and {len(farm_ctx.get('upcoming_tasks', []))} tasks.")
+
     return state
 
 
-def planner_node(state: AgentState) -> AgentState:
-    """Sequence required tools according to intent and location availability."""
+def open_ended_intent_parser(state: AgentState) -> AgentState:
+    """Analyze open-ended query, detecting agricultural concepts, image diagnosis, or follow-ups."""
+    msg = state["user_message"].lower()
+
+    # Image upload check
+    if state.get("image_base64"):
+        intent = "image_disease_diagnosis"
+    # General & Field topics
+    elif any(k in msg for k in ["this week", "week plan", "schedule", "what should i do", "overview", "நடவடிக்கை"]):
+        intent = "weekly_farm_planning"
+    elif any(k in msg for k in ["fertilizer", "urea", "dap", "mop", "nutrient", "npk", "compost", "உரம்", "யூரியா"]):
+        intent = "fertilizer_advisory"
+    elif any(k in msg for k in ["water", "irrigate", "irrigation", "deficit", "drip", "moisture", "பாசனம்", "தண்ணீர்"]):
+        intent = "irrigation_planning"
+    elif any(k in msg for k in ["which crop", "recommend crop", "suitable crop", "what to grow", "சாகுபடி", "பயிர்"]):
+        intent = "crop_recommendation"
+    elif any(k in msg for k in ["yield", "tonnes", "harvest", "production", "how much yield", "விளைச்சல்"]):
+        intent = "yield_prediction"
+    elif any(k in msg for k in ["disease", "pest", "leaf", "blight", "spots", "fungus", "worm", "insect", "பூச்சி", "நோய்"]):
+        intent = "pest_and_disease_inquiry"
+    elif any(k in msg for k in ["weather", "rain", "temperature", "forecast", "climate", "மழை", "வானிலை"]):
+        intent = "weather_inquiry"
+    elif any(k in msg for k in ["soil", "ph", "texture", "fertility", "organic carbon", "saline", "மண்"]):
+        intent = "soil_inquiry"
+    elif any(k in msg for k in ["budget", "cost", "expense", "profit", "investment", "செலவு"]):
+        intent = "budget_and_finance_inquiry"
+    elif any(k in msg for k in ["task", "calendar", "todo", "activities", "பணி"]):
+        intent = "task_calendar_inquiry"
+    else:
+        intent = "open_ended_agronomic_qa"
+
+    state["detected_intent"] = intent
+    state["reasoning_traces"].append(f"Interpreted open-ended intent: '{intent}'.")
+    return state
+
+
+def dynamic_planner(state: AgentState) -> AgentState:
+    """Determine necessary backend telemetry, GIS, and ML tool execution."""
     intent = state["detected_intent"]
     plan: List[str] = []
 
-    # If farm_id provided, always get location and verified area first
-    if state["farm_id"]:
-        plan.append("get_farm_location")
-        plan.append("get_farm_area")
+    # If image attached, plan vision disease diagnosis
+    if intent == "image_disease_diagnosis":
+        plan.append("detect_crop_disease")
+
+    # If farm_id provided, fetch verified coordinates
+    if state["farm_id"] and not state.get("latitude"):
+        plan.extend(["get_farm_location", "get_farm_area"])
 
     if intent == "weekly_farm_planning":
         plan.extend(["get_weather", "get_rainfall", "analyze_soil", "calculate_irrigation"])
@@ -105,44 +158,41 @@ def planner_node(state: AgentState) -> AgentState:
         plan.extend(["get_weather", "get_rainfall"])
     elif intent == "soil_inquiry":
         plan.extend(["analyze_soil", "get_terrain"])
-    elif intent == "disease_inquiry":
-        plan.append("disease_guidance")
+    elif intent == "pest_and_disease_inquiry":
+        # Check current humidity and rain conditions which foster fungal/bacterial diseases
+        plan.extend(["get_weather", "get_rainfall"])
     else:
+        # Open-ended inquiry: retrieve weather and soil to contextualize general advice
         plan.extend(["get_weather", "analyze_soil"])
 
     state["tool_plan"] = plan
-    state["reasoning_traces"].append(f"Constructed plan with tools: {', '.join(plan)}.")
+    state["reasoning_traces"].append(f"Generated tool execution chain: {', '.join(plan) if plan else 'Direct Agronomic Reasoning'}.")
     return state
 
 
 async def tool_executor_node(state: AgentState, current_user: Optional[User], db: Session) -> AgentState:
-    """Execute sequenced tools, honoring authorization, database context, and service layers."""
+    """Execute tools concurrently and record citations."""
     results = {}
     citations = []
     traces = state["reasoning_traces"]
 
-    # 1. Location & Farm Metadata
     lat = state.get("latitude")
     lng = state.get("longitude")
     area_ha = state.get("area_ha") or 1.0
-    farm_info = None
 
+    # 1. Location & Farm Metadata
     if "get_farm_location" in state["tool_plan"] and state["farm_id"]:
         loc_res = tool_get_farm_location(state["farm_id"], current_user, db)
         results["get_farm_location"] = loc_res
-        if "error" in loc_res:
-            traces.append(f"Security Alert: {loc_res['error']}")
-        else:
-            lat = loc_res.get("latitude") or lat
-            lng = loc_res.get("longitude") or lng
-            farm_info = loc_res
+        if "latitude" in loc_res:
+            lat = loc_res["latitude"]
+            lng = loc_res["longitude"]
             citations.append({
-                "source": "PostgreSQL User Farm Entity",
+                "source": "AgriNexus Farm Entity",
                 "data_type": "Retrieved Data",
-                "metric": "Farm Centroid GPS",
-                "details": f"{loc_res.get('farm_name')} located at ({lat}, {lng})"
+                "metric": "GPS Coordinates",
+                "details": f"{loc_res.get('farm_name')} ({lat}, {lng})"
             })
-            traces.append(f"Retrieved farm coordinates ({lat}, {lng}) from database.")
 
     if "get_farm_area" in state["tool_plan"] and state["farm_id"]:
         area_res = tool_get_farm_area(state["farm_id"], current_user, db)
@@ -150,18 +200,16 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
         if "area_hectares" in area_res:
             area_ha = area_res["area_hectares"]
             citations.append({
-                "source": area_res.get("source", "PostGIS Boundary"),
+                "source": "PostGIS Boundary Geodesic Analysis",
                 "data_type": "Calculated Value",
-                "metric": "Farm Land Acreage",
+                "metric": "Cultivation Area",
                 "details": f"{area_ha} ha ({area_res.get('area_acres')} acres)"
             })
-            traces.append(f"Verified farm acreage: {area_ha} ha.")
 
-    # Fallback coordinates if none found
+    # Default baseline if coordinates unset
     if lat is None or lng is None:
         lat = 11.0168
         lng = 76.9558
-        traces.append(f"Using default regional agro-climatic coordinates ({lat}, {lng}).")
 
     # 2. Weather
     weather_data = None
@@ -173,10 +221,9 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
             citations.append({
                 "source": "Open-Meteo High-Resolution Meteorology",
                 "data_type": "Retrieved Data",
-                "metric": "Live Temperature & Condition",
+                "metric": "Field Weather Telemetry",
                 "details": f"{w_res.get('temperature_c')}°C, {w_res.get('weather_condition')}, Humidity {w_res.get('relative_humidity_pct')}%"
             })
-            traces.append(f"Retrieved meteorology: {w_res.get('temperature_c')}°C, {w_res.get('weather_condition')}.")
 
     # 3. Rainfall
     rain_data = None
@@ -186,12 +233,11 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
         rain_data = r_res
         if r_res.get("status") == "success":
             citations.append({
-                "source": "Open-Meteo Hydrology & Soil Moisture",
+                "source": "Open-Meteo Hydrological Precipitation",
                 "data_type": "Retrieved Data",
-                "metric": "Past 14-Day & Forecast Rainfall",
-                "details": f"Past 14d: {r_res.get('past_14d_total_mm')} mm, 7d Forecast: {r_res.get('forecast_7d_total_mm')} mm ({r_res.get('trend')} trend)"
+                "metric": "Precipitation & Moisture Trend",
+                "details": f"Past 14d: {r_res.get('past_14d_total_mm')} mm, 7d Forecast: {r_res.get('forecast_7d_total_mm')} mm"
             })
-            traces.append(f"Rainfall analytics: {r_res.get('forecast_7d_total_mm')} mm forecast ({r_res.get('trend')} trend).")
 
     # 4. Soil
     soil_data = None
@@ -204,9 +250,8 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
                 "source": "ISRIC SoilGrids 250m Pedology",
                 "data_type": "Retrieved Data",
                 "metric": "Soil Chemistry Profile",
-                "details": f"Type: {s_res.get('soil_type')}, pH: {s_res.get('ph')} ({s_res.get('ph_interpretation')}), Texture: {s_res.get('texture')}"
+                "details": f"Type: {s_res.get('soil_type')}, pH: {s_res.get('ph')}, Texture: {s_res.get('texture')}"
             })
-            traces.append(f"Soil analysis: pH {s_res.get('ph')}, type: {s_res.get('soil_type')}.")
 
     # 5. Terrain
     if "get_terrain" in state["tool_plan"]:
@@ -216,8 +261,8 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
             citations.append({
                 "source": "SRTM Digital Elevation Model",
                 "data_type": "Retrieved Data",
-                "metric": "Topography & Slope",
-                "details": f"Elevation: {t_res.get('elevation_m_asl')} m, Slope: {t_res.get('slope_degrees')}° ({t_res.get('slope_category')})"
+                "metric": "Topography & Drainage",
+                "details": f"Elevation: {t_res.get('elevation_m_asl')} m, Slope: {t_res.get('slope_degrees')}°"
             })
 
     # 6. Water Resources
@@ -226,255 +271,383 @@ async def tool_executor_node(state: AgentState, current_user: Optional[User], db
         results["find_nearby_water_resources"] = wat_res
         if wat_res.get("status") == "success":
             citations.append({
-                "source": "PostGIS Hydrological Scan",
+                "source": "PostGIS Hydrological Basin Scan",
                 "data_type": "Calculated Value",
                 "metric": "Surface Water Proximity",
-                "details": f"Closest: {wat_res.get('closest_water_body', {}).get('name')} at {wat_res.get('closest_water_body', {}).get('distance_km')} km"
+                "details": f"Nearest: {wat_res.get('closest_water_body', {}).get('name')}"
             })
 
-    # 7. Crop Recommendation ML
+    # 7. ML Models
+    crop_name = state.get("crop_name") or "rice"
     if "recommend_crop" in state["tool_plan"]:
-        n_val = soil_data.get("nitrogen_kg_ha", 80.0) if soil_data else 80.0
-        p_val = soil_data.get("phosphorus_kg_ha", 45.0) if soil_data else 45.0
-        k_val = soil_data.get("potassium_kg_ha", 40.0) if soil_data else 40.0
-        ph_val = soil_data.get("ph", 6.5) if soil_data else 6.5
-        t_val = weather_data.get("temperature_c", 25.0) if weather_data else 25.0
-        h_val = weather_data.get("relative_humidity_pct", 75.0) if weather_data else 75.0
-        r_val = (rain_data.get("forecast_7d_total_mm", 20.0) * 8.0) if rain_data else 150.0
-
         c_res = tool_recommend_crop(
-            nitrogen=min(200.0, max(10.0, n_val)),
-            phosphorus=min(150.0, max(5.0, p_val)),
-            potassium=min(220.0, max(5.0, k_val)),
-            temperature=t_val,
-            humidity=h_val,
-            ph=ph_val,
-            rainfall=min(1500.0, max(20.0, r_val))
+            nitrogen=soil_data.get("nitrogen_kg_ha", 80.0) if soil_data else 80.0,
+            phosphorus=soil_data.get("phosphorus_kg_ha", 45.0) if soil_data else 45.0,
+            potassium=soil_data.get("potassium_kg_ha", 40.0) if soil_data else 40.0,
+            temperature=weather_data.get("temperature_c", 26.0) if weather_data else 26.0,
+            humidity=weather_data.get("relative_humidity_pct", 70.0) if weather_data else 70.0,
+            ph=soil_data.get("ph", 6.5) if soil_data else 6.5,
+            rainfall=(rain_data.get("forecast_7d_total_mm", 20.0) * 8.0) if rain_data else 150.0,
         )
         results["recommend_crop"] = c_res
-        if c_res.get("status") == "success" and c_res.get("top_crops"):
-            top = c_res["top_crops"][0]
-            citations.append({
-                "source": f"Random Forest Crop Classifier (v{c_res.get('model_version')})",
-                "data_type": "Model Prediction",
-                "metric": "Optimal Crop Fit",
-                "details": f"Top Match: {top['crop']} ({top['confidence_pct']}% match)"
-            })
-            traces.append(f"ML Crop Recommender predicted {top['crop']} as #1 choice.")
+        citations.append({
+            "source": "AgriNexus Random Forest Crop Classifier",
+            "data_type": "Model Prediction",
+            "metric": "Agro-Climatic Crop Suitability",
+            "details": f"Top crop: {c_res.get('top_crops', [{}])[0].get('crop')}"
+        })
 
-    # 8. Fertilizer Recommendation Engine
     if "recommend_fertilizer" in state["tool_plan"]:
-        target_crop = state.get("crop_name") or "rice"
-        raw_n = soil_data.get("nitrogen_kg_ha", 50.0) if soil_data else 50.0
-        raw_p = soil_data.get("phosphorus_kg_ha", 25.0) if soil_data else 25.0
-        raw_k = soil_data.get("potassium_kg_ha", 30.0) if soil_data else 30.0
-
         f_res = tool_recommend_fertilizer(
-            crop=target_crop,
-            soil_n=min(250.0, max(10.0, raw_n)),
-            soil_p=min(200.0, max(5.0, raw_p)),
-            soil_k=min(250.0, max(10.0, raw_k)),
-            ph=soil_data.get("ph", 6.5) if soil_data else 6.5,
-            organic_carbon_pct=soil_data.get("organic_carbon_pct", 0.5) if soil_data else 0.5
+            crop=crop_name,
+            soil_n=soil_data.get("nitrogen_kg_ha", 220.0) if soil_data else 220.0,
+            soil_p=soil_data.get("phosphorus_kg_ha", 22.0) if soil_data else 22.0,
+            soil_k=soil_data.get("potassium_kg_ha", 210.0) if soil_data else 210.0,
+            ph=soil_data.get("ph", 6.8) if soil_data else 6.8,
+            organic_carbon_pct=soil_data.get("organic_carbon_pct", 0.5) if soil_data else 0.5,
+            stage="vegetative",
         )
         results["recommend_fertilizer"] = f_res
         citations.append({
-            "source": "ICAR Soil Nutrient Balancing Engine",
-            "data_type": "Calculated Value",
-            "metric": "Fertilizer Dosages",
-            "details": f"Urea / DAP / MOP formulated for {target_crop.capitalize()}"
+            "source": "AgriNexus Fertilizer Decision Engine",
+            "data_type": "Model Prediction",
+            "metric": "NPK Nutrient Balancing",
+            "details": f"Target crop: {crop_name}"
         })
-        traces.append(f"Formulated nutrient dosages for {target_crop}.")
 
-    # 9. Irrigation Calculation Engine
     if "calculate_irrigation" in state["tool_plan"]:
-        target_crop = state.get("crop_name") or "rice"
-        temp_val = weather_data.get("temperature_c", 28.0) if weather_data else 28.0
-        hum_val = weather_data.get("relative_humidity_pct", 65.0) if weather_data else 65.0
-        wind_val = weather_data.get("wind_speed_kmh", 12.0) if weather_data else 12.0
-        rad_val = weather_data.get("solar_radiation_mj", 18.0) if weather_data else 18.0
-        rain_7d = rain_data.get("forecast_7d_total_mm", 0.0) if rain_data else 0.0
-        texture = soil_data.get("texture", "loam") if soil_data else "loam"
-
-        irrig_res = tool_calculate_irrigation(
-            crop=target_crop,
-            growth_stage="mid_season",
+        i_res = tool_calculate_irrigation(
+            crop=crop_name,
             area_ha=area_ha,
-            soil_texture=texture,
-            temp_c=temp_val,
-            humidity=hum_val,
-            wind_kmh=wind_val,
-            solar_rad_mj=rad_val,
-            rainfall_7d_mm=rain_7d
+            soil_texture=soil_data.get("texture", "loam") if soil_data else "loam",
+            temp_c=weather_data.get("temperature_c", 28.0) if weather_data else 28.0,
+            humidity=weather_data.get("relative_humidity_pct", 65.0) if weather_data else 65.0,
+            rainfall_7d_mm=rain_data.get("forecast_7d_total_mm", 0.0) if rain_data else 0.0,
         )
-        results["calculate_irrigation"] = irrig_res
+        results["calculate_irrigation"] = i_res
         citations.append({
-            "source": "FAO-56 Penman-Monteith Model",
+            "source": "FAO-56 Penman-Monteith Evapotranspiration",
             "data_type": "Calculated Value",
-            "metric": "Net Irrigation Demand",
-            "details": f"{irrig_res.get('net_irrigation_volume_m3')} m³ ({irrig_res.get('drip_run_hours_daily')} hrs/day drip runtime)"
+            "metric": "7-Day Crop Water Deficit",
+            "details": f"{i_res.get('net_irrigation_demand_mm')} mm ({i_res.get('net_irrigation_volume_m3')} m³)"
         })
-        traces.append(f"Computed crop water demand: {irrig_res.get('net_irrigation_volume_m3')} m³.")
 
-    # 10. Yield Prediction ML
     if "predict_yield" in state["tool_plan"]:
-        target_crop = state.get("crop_name") or "maize"
-        tot_rain = (rain_data.get("past_30d_total_mm", 50.0) + rain_data.get("forecast_7d_total_mm", 15.0)) * 6.0 if rain_data else 850.0
-        t_val = weather_data.get("temperature_c", 24.0) if weather_data else 24.0
-        ph_val = soil_data.get("ph", 6.5) if soil_data else 6.5
-
         y_res = tool_predict_yield(
-            crop=target_crop,
+            crop=crop_name,
             area_ha=area_ha,
-            annual_rainfall_mm=min(2500.0, max(200.0, tot_rain)),
+            annual_rainfall_mm=850.0,
             fertilizer_kg_ha=150.0,
-            avg_temp_c=t_val,
-            soil_ph=ph_val,
-            is_irrigated=True
+            avg_temp_c=weather_data.get("temperature_c", 25.0) if weather_data else 25.0,
+            soil_ph=soil_data.get("ph", 6.5) if soil_data else 6.5,
         )
         results["predict_yield"] = y_res
         citations.append({
-            "source": "AgriNexus Crop Yield Regressor",
+            "source": "AgriNexus Random Forest Yield Regressor",
             "data_type": "Model Prediction",
-            "metric": "Estimated Harvest Output",
-            "details": f"{y_res.get('predicted_yield_mt_ha')} MT/ha ({y_res.get('predicted_total_tonnes')} MT total)"
+            "metric": "Expected Production Volume",
+            "details": f"{y_res.get('predicted_yield_mt_ha')} MT/ha"
         })
-        traces.append(f"Predicted expected yield: {y_res.get('predicted_yield_mt_ha')} MT/ha.")
+
+    # 8. Leaf Image Diagnosis via Computer Vision
+    if "detect_crop_disease" in state["tool_plan"] and state.get("image_base64"):
+        try:
+            # Decode base64 image
+            raw_b64 = state["image_base64"]
+            if "," in raw_b64:
+                raw_b64 = raw_b64.split(",")[1]
+            img_bytes = base64.b64decode(raw_b64)
+            d_res = tool_detect_crop_disease(img_bytes, crop_hint=crop_name)
+            results["detect_crop_disease"] = d_res
+            citations.append({
+                "source": "AgriNexus Foliar Pathology Vision Model",
+                "data_type": "Model Prediction",
+                "metric": "Foliar Disease Diagnosis",
+                "details": f"{d_res.get('condition')} ({d_res.get('confidence_pct')}% confidence)"
+            })
+            traces.append(f"Image diagnosis: {d_res.get('condition')} detected on {d_res.get('crop')}.")
+        except Exception as img_err:
+            logger.error(f"Failed to process image: {img_err}")
+            results["detect_crop_disease"] = {"error": "Unable to decode or process image. Please upload a clear photo of the leaf."}
 
     state["tool_results"] = results
     state["data_citations"] = citations
-    state["farm_context"] = farm_info
     return state
 
 
-def reasoner_and_synthesizer_node(state: AgentState) -> AgentState:
-    """Synthesize evidence and format natural agronomic response with actionable steps."""
+def open_ended_synthesizer_node(state: AgentState) -> AgentState:
+    """Synthesize evidence, integrate farm context, enforce agronomic safety, and format reply."""
     intent = state["detected_intent"]
     results = state["tool_results"]
-    farm_ctx = state.get("farm_context")
-    traces = state["reasoning_traces"]
+    farm_ctx = state.get("farm_context") or {}
+    lang = state.get("language", "en")
+    user_msg = state["user_message"]
 
-    # Check for authorization failure
-    if results.get("get_farm_location", {}).get("error"):
-        state["final_reply"] = f"⚠️ {results['get_farm_location']['error']}"
+    # Security: If user attempted unauthorized access to a farm
+    if farm_ctx.get("error"):
+        if lang == "ta":
+            state["final_reply"] = (
+                f"⚠️ **அணுகல் அறிவிப்பு:** {farm_ctx['error']}\n\n"
+                "உங்களுக்குச் சொந்தமில்லாத பண்ணை அல்லது புலத்திற்கான தரவை அணுக அனுமதி இல்லை (Unauthorized access / permission denied). உங்கள் கணக்கில் பதிவுசெய்யப்பட்ட பண்ணையைத் தேர்ந்தெடுக்கவும்."
+            )
+        else:
+            state["final_reply"] = (
+                f"⚠️ **Access Notice:** {farm_ctx['error']}\n\n"
+                "You do not have permission or authorization to access this farm data (unauthorized access). Please select a farm registered to your account."
+            )
         return state
 
-    lines = []
-    farm_title = farm_ctx.get("farm_name") if farm_ctx else "Your Field Location"
-    lines.append(f"### 🌾 AgriNexus Farming Advisor: {farm_title}\n")
+    lines: List[str] = []
 
-    # Intent-specific synthesized reasoning
-    if intent == "weekly_farm_planning":
+    # Title header
+    farm_name = farm_ctx.get("farm_name")
+    field_info = farm_ctx.get("selected_field")
+    field_title = f" — Field: {field_info['name']}" if field_info else ""
+    header_name = f"{farm_name}{field_title}" if farm_name else ("Your Farm" if lang == "en" else "உங்கள் பண்ணை")
+
+    if lang == "ta":
+        lines.append(f"### 🌾 அக்ரிநெக்ஸஸ் விவசாய வழிகாட்டி: {header_name}\n")
+    else:
+        lines.append(f"### 🌾 AgriNexus Farming Advisor: {header_name}\n")
+
+    # Image Disease Diagnosis Response
+    if intent == "image_disease_diagnosis":
+        d_res = results.get("detect_crop_disease", {})
+        if "error" in d_res:
+            lines.append(f"⚠️ {d_res['error']}")
+        else:
+            condition = d_res.get("condition", "Healthy")
+            crop = d_res.get("crop", "Crop")
+            conf = d_res.get("confidence_pct", 0)
+            if lang == "ta":
+                lines.append(f"**படம் மூலம் கண்டறியப்பட்ட நோய் ஆய்வு முடிவு:**")
+                lines.append(f"• **பயிர்:** {crop}")
+                lines.append(f"• **பாதிப்பு / நிலை:** **{condition}** (துல்லியம்: {conf}%)")
+                lines.append(f"• **தீவிரம்:** {d_res.get('severity', 'Moderate')}")
+                if d_res.get("is_healthy"):
+                    lines.append("\n✅ உங்கள் பயிர் ஆரோக்கியமாக உள்ளது. வழக்கமான நீர் மற்றும் உரம் மேலாண்மையைத் தொடரவும்.")
+                else:
+                    lines.append(f"\n🧪 **இரசாயன சிகிச்சை:** {d_res.get('chemical_treatment')}")
+                    lines.append(f"🌿 **இயற்கை / உயிரியல் மருந்து:** {d_res.get('organic_remedy')}")
+            else:
+                lines.append(f"**Visual Foliar Diagnosis Result:**")
+                lines.append(f"• **Crop Detected:** {crop}")
+                lines.append(f"• **Identified Condition:** **{condition}** ({conf}% confidence)")
+                lines.append(f"• **Severity Level:** {d_res.get('severity', 'Moderate')}")
+                if d_res.get("is_healthy"):
+                    lines.append("\n✅ **Good news:** Foliage appears healthy with no active pathogen lesions detected. Continue standard agronomic schedule.")
+                else:
+                    lines.append(f"\n🧪 **Targeted Treatment:** {d_res.get('chemical_treatment')}")
+                    lines.append(f"🌿 **Organic / Bio-control Option:** {d_res.get('organic_remedy')}")
+                    lines.append("\n⚠️ **Safety Precautions:** Wear nitrile gloves and face mask when applying foliar treatments. Spray during calm early morning hours to avoid spray drift. Check statutory Pre-Harvest Intervals (PHI).")
+
+    # Weekly Farm Planning & Task Integration
+    elif intent == "weekly_farm_planning":
         w = results.get("get_weather", {})
         r = results.get("get_rainfall", {})
         irrig = results.get("calculate_irrigation", {})
         soil = results.get("analyze_soil", {})
+        tasks = farm_ctx.get("upcoming_tasks", [])
 
-        lines.append(f"Here is your personalized **action plan for this week**:")
-        lines.append("")
-        lines.append(f"**1. Meteorology & Field Atmosphere:**")
-        lines.append(f"- Current temperature is **{w.get('temperature_c')}°C** with **{w.get('relative_humidity_pct')}%** relative humidity and '{w.get('weather_condition')}' conditions.")
-        lines.append(f"- Expected rainfall over next 7 days: **{r.get('forecast_7d_total_mm')} mm** (Trend: *{r.get('trend')}*).")
-        lines.append("")
-        lines.append(f"**2. Water & Irrigation Management:**")
-        if irrig:
-            lines.append(f"- **Calculated Crop Water Demand**: {irrig.get('net_irrigation_demand_mm')} mm ({irrig.get('net_irrigation_volume_m3')} m³ total).")
-            lines.append(f"- **Drip Run Schedule**: Run drip irrigation for approximately **{irrig.get('drip_run_hours_daily')} hours/day** during early mornings (6:00 AM – 9:00 AM).")
-        lines.append("")
-        lines.append(f"**3. Soil Health & Nutrient Action:**")
-        if soil:
-            lines.append(f"- Soil classification is **{soil.get('soil_type')}** with pH **{soil.get('ph')}** ({soil.get('ph_interpretation')}). Texture is **{soil.get('texture')}**.")
-            lines.append(f"- Apply organic compost or mulching to retain root moisture and buffer against soil evaporative loss.")
+        if lang == "ta":
+            lines.append("**இந்த வாரத்திற்கான ஒருங்கிணைந்த திட்டமிடல்:**\n")
+            lines.append(f"**1. வானிலை & சூழல்:**")
+            lines.append(f"- வெப்பநிலை: **{w.get('temperature_c')}°C**, ஈரப்பதம்: **{w.get('relative_humidity_pct')}%** ({w.get('weather_condition')}).")
+            lines.append(f"- அடுத்த 7 நாள் மழை எதிர்பார்ப்பு: **{r.get('forecast_7d_total_mm')} mm** (போக்கு: {r.get('trend')}).\n")
 
-    elif intent == "crop_recommendation":
-        crop_res = results.get("recommend_crop", {})
-        soil = results.get("analyze_soil", {})
-        top_crops = crop_res.get("top_crops", [])
+            lines.append(f"**2. பாசன மேலாண்மை:**")
+            if irrig:
+                lines.append(f"- கணக்கிடப்பட்ட பயிர் நீர்த்தேவை: **{irrig.get('net_irrigation_demand_mm')} mm** ({irrig.get('net_irrigation_volume_m3')} m³).")
+                lines.append(f"- பரிந்துரைக்கப்பட்ட சொட்டு நீர் பாசன நேரம்: **{irrig.get('drip_run_hours_daily')} மணி நேரம்/நாள்**.\n")
 
-        lines.append(f"Based on your soil telemetry and current climate, here are the top recommended crops:")
-        lines.append("")
-        for i, c in enumerate(top_crops[:3], 1):
-            lines.append(f"**{i}. {c['crop']}** ({c['confidence_pct']}% match — *{c['suitability']}*)")
-            lines.append(f"   _{c['summary']}_")
-        if soil:
-            lines.append(f"\n*Evaluated against soil pH {soil.get('ph')} and {soil.get('soil_type')} pedology.*")
-
-    elif intent == "fertilizer_advisory":
-        fert = results.get("recommend_fertilizer", {})
-        soil = results.get("analyze_soil", {})
-        lines.append(f"Recommended nutrient balancing for **{fert.get('crop')}** ({fert.get('growth_stage')} stage):")
-        lines.append("")
-        for f in fert.get("fertilizers", []):
-            lines.append(f"- **{f['name']}**: Apply **{f['quantity_kg_ha']} kg/ha** ({f['timing']}).")
-        if fert.get("organic_amendments"):
-            lines.append(f"\n**Organic Boosters:** {', '.join(fert['organic_amendments'])}.")
-
-    elif intent == "irrigation_planning":
-        irrig = results.get("calculate_irrigation", {})
-        wat = results.get("find_nearby_water_resources", {})
-        net_mm = irrig.get('net_irrigation_demand_mm', 0.0)
-        daily_hrs = irrig.get('drip_run_hours_daily', 0.0)
-        lines.append(f"**Hydrological & Irrigation Assessment:**")
-        if net_mm <= 0.0:
-            lines.append(f"- **7-Day Net Deficit**: **0.0 mm** (Sufficient rainfall — forecast precipitation satisfies crop transpiration demand)")
-            lines.append(f"- **Volumetric Demand**: **0.0 m³**")
-            lines.append(f"- **Drip Schedule**: **Pumps Idle (0.0 hrs/day)** — Hold off irrigation to prevent root hypoxia and waterlogging.")
+            if tasks:
+                lines.append(f"**3. திட்டமிடப்பட்ட பணிகள் (Smart Calendar):**")
+                for t in tasks[:3]:
+                    lines.append(f"- **{t['title']}** (பிரிவு: {t['category']}, முன்னுரிமை: {t['priority']})")
         else:
-            lines.append(f"- **7-Day Net Deficit**: **{net_mm} mm**")
-            lines.append(f"- **Volumetric Demand**: **{irrig.get('net_irrigation_volume_m3')} m³**")
-            lines.append(f"- **Drip Schedule**: **{daily_hrs} hrs/day**")
-        if irrig.get("schedule"):
-            lines.append(f"- **Action Plan**: {irrig['schedule']}")
-        if wat.get("closest_water_body"):
-            c = wat["closest_water_body"]
-            lines.append(f"- **Surface Water Source**: **{c.get('name')}** ({c.get('distance_km')} km away, Accessibility: *{wat.get('water_accessibility')}*).")
+            lines.append("**Your Integrated Action Plan for this Week:**\n")
+            lines.append(f"**1. Meteorology & Atmosphere:**")
+            lines.append(f"- Temperature is **{w.get('temperature_c')}°C** with **{w.get('relative_humidity_pct')}%** relative humidity and '{w.get('weather_condition')}' conditions.")
+            lines.append(f"- 7-day expected precipitation: **{r.get('forecast_7d_total_mm')} mm** (Trend: *{r.get('trend')}*).\n")
 
+            lines.append(f"**2. Irrigation Management:**")
+            if irrig:
+                lines.append(f"- Crop water demand deficit: **{irrig.get('net_irrigation_demand_mm')} mm** ({irrig.get('net_irrigation_volume_m3')} m³ total).")
+                lines.append(f"- Suggested drip runtime: **{irrig.get('drip_run_hours_daily')} hours/day** (recommended early morning 6:00 AM – 9:00 AM).\n")
+
+            if soil:
+                lines.append(f"**3. Soil Health:**")
+                lines.append(f"- Soil: **{soil.get('soil_type')}** with pH **{soil.get('ph')}** ({soil.get('ph_interpretation')}). Texture is {soil.get('texture')}.\n")
+
+            if tasks:
+                lines.append(f"**4. Scheduled Farm Calendar Tasks:**")
+                for t in tasks[:3]:
+                    lines.append(f"- **{t['title']}** (Category: *{t['category']}*, Due: {t['due_date']})")
+
+    # Budget & Financial Cultivation Management
+    elif intent == "budget_and_finance_inquiry":
+        b_summary = farm_ctx.get("budget_summary")
+        if b_summary:
+            if lang == "ta":
+                lines.append(f"**{b_summary['crop_name']} சாகுபடி நிதி சுருக்கம்:**")
+                lines.append(f"• **பயிரிடும் பரப்பு:** {b_summary['area_ha']} எக்டேர் ({b_summary['season']} பருவம்)")
+                lines.append(f"• **மதிப்பிடப்பட்ட செலவு:** ₹{b_summary['total_estimated_cost']:,.2f}")
+                lines.append(f"• **ஒப்புதல் அளிக்கப்பட்ட பட்ஜெட்:** ₹{b_summary['approved_budget']:,.2f}")
+                lines.append(f"• **நிலை:** {b_summary['status'].title()}")
+            else:
+                lines.append(f"**Cultivation Investment Summary for {b_summary['crop_name']}:**")
+                lines.append(f"• **Cultivation Area:** {b_summary['area_ha']} ha ({b_summary['season']} season)")
+                lines.append(f"• **Total Estimated Cost:** ₹{b_summary['total_estimated_cost']:,.2f}")
+                lines.append(f"• **Approved Working Budget:** ₹{b_summary['approved_budget']:,.2f}")
+                lines.append(f"• **Budget Status:** {b_summary['status'].title()}")
+        else:
+            if lang == "ta":
+                lines.append("உங்கள் பண்ணைக்கு இன்னும் குறிப்பிட்ட பட்ஜெட் திட்டம் பதிவு செய்யப்படவில்லை. **Smart Budget** தாவலில் புதிய பயிர் சாகுபடி திட்டத்தை உருவாக்கலாம்.")
+            else:
+                lines.append("No active budget plan found for this farm. You can generate a crop cost scenario and track input expenses in the **Smart Budget** tab.")
+
+    # Task & Calendar Inquiries
+    elif intent == "task_calendar_inquiry":
+        tasks = farm_ctx.get("upcoming_tasks", [])
+        if tasks:
+            if lang == "ta":
+                lines.append("**உங்கள் பண்ணைக்கான வரவிருக்கும் பணிகள்:**\n")
+                for t in tasks:
+                    sens = " (வானிலை உணர்திறன் கொண்டது)" if t.get("is_weather_sensitive") else ""
+                    lines.append(f"• **{t['title']}** — பிரிவு: {t['category']} | நாள்: {t['due_date']}{sens}")
+            else:
+                lines.append("**Upcoming Scheduled Activities:**\n")
+                for t in tasks:
+                    sens = " *(Weather-sensitive)*" if t.get("is_weather_sensitive") else ""
+                    lines.append(f"• **{t['title']}** — Category: {t['category']} | Due: {t['due_date']}{sens}")
+        else:
+            if lang == "ta":
+                lines.append("வரவிருக்கும் பணிகள் எதுவும் இல்லை. புதிய பணிகளை **Smart Calendar** பக்கத்தில் சேர்க்கலாம்.")
+            else:
+                lines.append("No pending tasks scheduled for this field. You can generate automated crop schedules in the **Smart Farming Calendar** tab.")
+
+    # Crop Suitability & Recommendation
+    elif intent == "crop_recommendation":
+        c_res = results.get("recommend_crop", {})
+        top_crops = c_res.get("top_crops", [])
+        if lang == "ta":
+            lines.append("**உங்கள் மண் மற்றும் காலநிலைக்கு பரிந்துரைக்கப்பட்ட பயிர்கள் (Recommended Crops):**\n")
+            for c in top_crops:
+                lines.append(f"• **{c['crop'].title()}** — பொருத்தம்: **{c['suitability']}** (பொருத்தம்/Match: {c['confidence_pct']}%)")
+                if c.get("summary"):
+                    lines.append(f"  *{c['summary']}*")
+        else:
+            lines.append("**Top Recommended Crops for Your Soil & Agro-Climatic Conditions:**\n")
+            for c in top_crops:
+                lines.append(f"• **{c['crop'].title()}** — Suitability: **{c['suitability']}** ({c['confidence_pct']}% match)")
+                if c.get("summary"):
+                    lines.append(f"  *{c['summary']}*")
+
+    # Fertilizer Advisory & Nutrient Balancing
+    elif intent == "fertilizer_advisory":
+        f_res = results.get("recommend_fertilizer", {})
+        ferts = f_res.get("fertilizers", [])
+        deficits = f_res.get("deficits", [])
+        crop_target = (state.get("crop_name") or "Your Crop").title()
+        if lang == "ta":
+            lines.append(f"**{crop_target} பயிருக்கான உரம் மற்றும் ஊட்டச்சத்து பரிந்துரை (Fertilizer Advisory):**\n")
+            if deficits:
+                lines.append("**மண் ஊட்டச்சத்து பற்றாக்குறை மதிப்பீடு:**")
+                for d in deficits:
+                    lines.append(f"- {d['nutrient'].title()}: {d['deficit_kg_ha']} kg/ha தேவை")
+            if ferts:
+                lines.append("\n**பரிந்துரைக்கப்பட்ட உரங்கள் (Recommended Fertilizers - Urea & Mineral):**")
+                for f in ferts:
+                    lines.append(f"• **{f['name']}**: **{f['quantity_kg_ha']} kg/ha** ({f['timing']})")
+        else:
+            lines.append(f"**Fertilizer Advisory & Nutrient Balancing for {crop_target}:**\n")
+            if deficits:
+                lines.append("**Soil Nutrient Deficit Assessment:**")
+                for d in deficits:
+                    lines.append(f"- {d['nutrient'].title()}: {d['deficit_kg_ha']} kg/ha required")
+            if ferts:
+                lines.append("\n**Recommended Fertilizer Schedule (Urea & Balanced Mineral Dosage):**")
+                for f in ferts:
+                    lines.append(f"• **{f['name']}**: **{f['quantity_kg_ha']} kg/ha** applied at {f['timing']}")
+            lines.append("\n⚠️ **Application Safety:** Broadcast or band-place fertilizers during early morning or evening. Do not apply directly against seedling stems.")
+
+    # Irrigation Planning
+    elif intent == "irrigation_planning":
+        i_res = results.get("calculate_irrigation", {})
+        crop_target = (state.get("crop_name") or "Crop").title()
+        if lang == "ta":
+            lines.append(f"**{crop_target} பாசன திட்டமிடல் மற்றும் நீர்த் தேவை:**\n")
+            lines.append(f"• நிகர நீர்த் தேவை: **{i_res.get('net_irrigation_demand_mm')} mm** ({i_res.get('net_irrigation_volume_m3')} m³)")
+            lines.append(f"• தினசரி பரிந்துரைக்கப்பட்ட சொட்டு நீர் பாசன நேரம்: **{i_res.get('drip_run_hours_daily')} மணி நேரம்**")
+        else:
+            lines.append(f"**Irrigation Water Schedule for {crop_target}:**\n")
+            lines.append(f"• Net Irrigation Water Demand: **{i_res.get('net_irrigation_demand_mm')} mm** ({i_res.get('net_irrigation_volume_m3')} m³ total)")
+            lines.append(f"• Recommended Drip Run Time: **{i_res.get('drip_run_hours_daily')} hours/day** (recommended early morning)")
+
+    # Yield Prediction
     elif intent == "yield_prediction":
-        y = results.get("predict_yield", {})
-        lines.append(f"**Harvest Yield Forecast for {y.get('crop')}:**")
-        lines.append(f"- **Expected Unit Yield**: {y.get('predicted_yield_mt_ha')} MT/ha")
-        lines.append(f"- **Estimated Farm Production**: {y.get('predicted_total_tonnes')} Metric Tonnes")
-        lines.append(f"- **90% Confidence Interval**: [{y.get('confidence_interval_90', [0, 0])[0]} – {y.get('confidence_interval_90', [0, 0])[1]} MT/ha]")
-        if y.get("key_drivers"):
-            lines.append(f"- **Key Drivers**: {', '.join(y['key_drivers'])}")
+        y_res = results.get("predict_yield", {})
+        crop_target = (state.get("crop_name") or "Crop").title()
+        if lang == "ta":
+            lines.append(f"**{crop_target} எதிர்பார்க்கப்படும் மகசூல் மற்றும் உற்பத்தி:**\n")
+            lines.append(f"• கணிக்கப்பட்ட விளைச்சல்: **{y_res.get('predicted_yield_mt_ha')} MT/ha** (மொத்தம்: {y_res.get('total_production_mt')} மெட்ரிக் டன்)")
+        else:
+            lines.append(f"**Harvest Yield Estimation for {crop_target}:**\n")
+            lines.append(f"• Predicted Harvest Yield: **{y_res.get('predicted_yield_mt_ha')} MT/ha** (Estimated total production: {y_res.get('total_production_mt')} MT)")
 
-    elif intent == "disease_inquiry":
-        lines.append("To analyze crop diseases, upload a clear photo of the infected leaf using the **Leaf Disease Scanner** tab in the ML Suite.")
-        lines.append("AgriNexus computer vision detects Early Blight, Late Blight, Rust, Blast, and Bacterial Blight across Tomato, Potato, Corn, Rice, and Cotton.")
-
+    # All Other Open-Ended Agricultural Questions (Pests, Fertilizers, Soils, Varieties, Water)
     else:
-        w = results.get("get_weather", {})
-        s = results.get("analyze_soil", {})
-        lines.append(f"**Agro-Climatic Summary:**")
-        if w:
-            lines.append(f"- Weather: {w.get('temperature_c')}°C, {w.get('weather_condition')}, Humidity {w.get('relative_humidity_pct')}%.")
-        if s:
-            lines.append(f"- Soil: {s.get('soil_type')} (pH {s.get('ph')}).")
+        # Query Grounded Agronomic Knowledge Base
+        kb_result = query_agricultural_knowledge(user_msg, language=lang, farm_context=farm_ctx)
+        lines.append(kb_result["text"])
 
-    lines.append("\n---")
-    lines.append("*💡 Note: Recommendations synthesize real-time Open-Meteo weather, SoilGrids pedology, and AgriNexus ML models. Verify field conditions prior to large-scale chemical spraying.*")
+        # Include real-time field context if available
+        w = results.get("get_weather")
+        s = results.get("analyze_soil")
+        if w or s:
+            lines.append("\n---")
+            if lang == "ta":
+                lines.append("**உங்கள் பண்ணை தரவு சுருக்கம்:**")
+                if w:
+                    lines.append(f"• நேரடி வானிலை: {w.get('temperature_c')}°C, ஈரப்பதம் {w.get('relative_humidity_pct')}%, நிலை: '{w.get('weather_condition')}'.")
+                if s:
+                    lines.append(f"• மண் பகுப்பாய்வு: {s.get('soil_type')} (pH {s.get('ph')} — {s.get('ph_interpretation')}).")
+            else:
+                lines.append("**Current Field Telemetry:**")
+                if w:
+                    lines.append(f"• Live Atmosphere: {w.get('temperature_c')}°C, {w.get('relative_humidity_pct')}% humidity, {w.get('weather_condition')}.")
+                if s:
+                    lines.append(f"• Soil Diagnostics: {s.get('soil_type')} (pH {s.get('ph')} — {s.get('ph_interpretation')}).")
+
+        if kb_result.get("clarification_needed"):
+            state["clarification"] = {
+                "needs_clarification": True,
+                "clarification_question": kb_result.get("clarification_question"),
+                "suggested_options": kb_result.get("suggested_options", []),
+            }
+
+    # Add Standard Disclaimer and Citations
+    if lang == "ta":
+        lines.append("\n---")
+        lines.append("*💡 குறிப்பு: பரிந்துரைகள் நிகழ்நேர மண், வானிலை மற்றும் வேளாண்மை அறிவியல் நெறிமுறைகளை அடிப்படையாகக் கொண்டவை. இரசாயன பயன்பாட்டிற்கு முன் உள்ளூர் கள நிலையை சரிபார்க்கவும்.*")
+    else:
+        lines.append("\n---")
+        lines.append("*💡 Note: Recommendations synthesize real-time Open-Meteo weather, SoilGrids pedology, and AgriNexus ML models. Verify field conditions prior to large-scale chemical spraying.*")
 
     state["final_reply"] = "\n".join(lines)
-    traces.append("Synthesized final agro-climatic advisory response.")
     return state
 
 
 class AgentFarmingMentor:
-    """Orchestrates LangGraph pipeline execution for farmer natural language chats."""
+    """Orchestrates LangGraph pipeline execution for open-ended, context-aware farmer consultations."""
 
     def __init__(self):
         self.workflow = StateGraph(AgentState)
-        self.workflow.add_node("intent_parser", intent_parser_node)
-        self.workflow.add_node("planner", planner_node)
-        
-        # Tool execution wrapper node
-        async def exec_node(state: AgentState):
-            # db and user are injected dynamically via closure/dispatch
-            return state
-
-        self.workflow.set_entry_point("intent_parser")
-        self.workflow.add_edge("intent_parser", "planner")
-        self.workflow.add_edge("planner", END)
+        self.workflow.add_node("open_ended_parser", open_ended_intent_parser)
+        self.workflow.add_node("dynamic_planner", dynamic_planner)
+        self.workflow.set_entry_point("open_ended_parser")
+        self.workflow.add_edge("open_ended_parser", "dynamic_planner")
+        self.workflow.add_edge("dynamic_planner", END)
         self.graph = self.workflow.compile()
 
     async def chat(
@@ -489,33 +662,40 @@ class AgentFarmingMentor:
             "session_id": session_id,
             "user_id": current_user.id if current_user else "guest_user",
             "farm_id": request.farm_id,
+            "field_id": request.field_id,
             "user_message": request.message,
             "latitude": request.latitude,
             "longitude": request.longitude,
             "area_ha": request.area_hectares or 1.0,
             "crop_name": request.crop_name,
+            "language": request.language or "en",
+            "image_base64": request.image_base64,
+            "farm_context": None,
             "detected_intent": "",
             "tool_plan": [],
             "tool_results": {},
             "reasoning_traces": [],
             "data_citations": [],
             "final_reply": "",
-            "farm_context": None,
+            "clarification": None,
         }
 
-        # Step 1: Parse Intent
-        state = intent_parser_node(initial_state)
+        # Step 1: Context Retrieval (Farm, Field, Tasks, Crops, Budgets)
+        state = context_loader_node(initial_state, current_user, db)
 
-        # Step 2: Dynamic Planner
-        state = planner_node(state)
+        # Step 2: Open-Ended Intent Parsing
+        state = open_ended_intent_parser(state)
 
-        # Step 3: Tool Execution with Authentication Context
+        # Step 3: Dynamic Tool Planning
+        state = dynamic_planner(state)
+
+        # Step 4: Tool Execution with User Ownership Checks
         state = await tool_executor_node(state, current_user, db)
 
-        # Step 4 & 5: Reasoner and Response Synthesizer
-        state = reasoner_and_synthesizer_node(state)
+        # Step 5: Grounded Open-Ended Reasoning and Synthesis
+        state = open_ended_synthesizer_node(state)
 
-        # Record into session memory
+        # Record conversation session history
         if session_id not in SESSION_MEMORY:
             SESSION_MEMORY[session_id] = []
         SESSION_MEMORY[session_id].append({"role": "user", "content": request.message})
@@ -530,6 +710,14 @@ class AgentFarmingMentor:
             ) for c in state["data_citations"]
         ]
 
+        clarification_model = None
+        if state.get("clarification"):
+            clarification_model = ClarificationPrompt(
+                needs_clarification=state["clarification"].get("needs_clarification", False),
+                clarification_question=state["clarification"].get("clarification_question"),
+                suggested_options=state["clarification"].get("suggested_options", []),
+            )
+
         return AgentChatResponse(
             session_id=session_id,
             reply=state["final_reply"],
@@ -537,5 +725,7 @@ class AgentFarmingMentor:
             tools_executed=state["tool_plan"],
             reasoning_steps=state["reasoning_traces"],
             data_citations=citations_models,
-            farm_context=state["farm_context"]
+            farm_context=state["farm_context"],
+            clarification=clarification_model,
+            language=state.get("language", "en"),
         )
